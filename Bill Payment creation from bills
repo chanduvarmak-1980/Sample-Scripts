@@ -1,0 +1,416 @@
+/**
+ * KCARE Bill Payment Creator
+ * ============================================================
+ * Script Type : Scheduled Script
+ * Script ID   : customscript_kcare_bill_payments
+ * Deploy ID   : customdeploy_kcare_bill_payments
+ *
+ * PARAMETERS (set on the deployment record):
+ * ─────────────────────────────────────────────────────────────
+ * custscript_kcare_file_id       | File ID         | Integer
+ *   Internal ID of the CSV in File Cabinet
+ *
+ * custscript_kcare_start_row     | Starting Row    | Integer
+ *   1-based data row to begin from (row 1 = first data row, skip header).
+ *   Defaults to 1 on first run; auto-updated after each batch.
+ *
+ * custscript_kcare_bank_account  | Bank Account ID | List/Record (Account)
+ *   Internal ID of the bank / clearing account used for the payment.
+ *
+ * HOW IT WORKS
+ * ─────────────────────────────────────────────────────────────
+ * 1. Reads the CSV from File Cabinet.
+ * 2. Groups rows by (Vendor Name + Payment Date) — one bill payment per group.
+ * 3. For each group it:
+ *    a. Resolves the vendor by entityid / altname search.
+ *    b. Finds each bill by Document Number (fallback: Transaction Number).
+ *    c. Creates one vendor payment applying all bills in the group.
+ *    d. Uses Payment Date from the CSV as the transaction date.
+ * 4. After every 100 processed rows the script reschedules itself.
+ * 5. Skips rows with no Payment Date.
+ *
+ * LOGGING STRATEGY
+ * ─────────────────────────────────────────────────────────────
+ * Only AUDIT and ERROR level logs are used in production to stay
+ * well under NetSuite's log execution threshold.
+ * Set DEBUG_MODE = true temporarily to enable debug-level detail.
+ * All per-record messages are batched into single log entries to
+ * minimise total log volume per execution.
+ *
+ * CSV EXPECTED COLUMNS:
+ *   Date, Document Number, Transaction Number, Name, Amount,
+ *   Status, Memo, Paid Date (VL Bills), Payment Date, Payment Total,
+ *   KCARE Bills Sum for This Payment
+ * ============================================================
+ */
+
+/**
+ * @NApiVersion 2.1
+ * @NScriptType ScheduledScript
+ * @NModuleScope SameAccount
+ */
+define([
+    'N/file',
+    'N/record',
+    'N/search',
+    'N/runtime',
+    'N/task',
+    'N/log'
+], (file, record, search, runtime, task, log) => {
+
+    // ─── CONSTANTS ────────────────────────────────────────────────────────────
+    const BATCH_SIZE      = 100;
+    const PARAM_FILE_ID   = 'custscript_kcare_file_id';
+    const PARAM_START_ROW = 'custscript_kcare_start_row';
+    const PARAM_BANK_ACCT = 'custscript_kcare_bank_account';
+
+    /**
+     * Set to true ONLY when diagnosing issues.
+     * Keeping this false prevents log throttling emails from NetSuite.
+     * All debug calls go through dbg() so this one flag controls everything.
+     */
+    const DEBUG_MODE = false;
+    const dbg = (title, detail) => { if (DEBUG_MODE) log.debug(title, detail); };
+
+    // ─── ENTRY POINT ──────────────────────────────────────────────────────────
+    const execute = (context) => {
+        const scriptObj  = runtime.getCurrentScript();
+        const fileId     = parseInt(scriptObj.getParameter({ name: PARAM_FILE_ID })   || '0', 10);
+        const startRow   = parseInt(scriptObj.getParameter({ name: PARAM_START_ROW }) || '1', 10);
+        const bankAcctId = parseInt(scriptObj.getParameter({ name: PARAM_BANK_ACCT }) || '0', 10);
+
+        if (!fileId || !bankAcctId) {
+            log.error('MISSING PARAMS', `File ID: ${fileId} | Bank Account ID: ${bankAcctId}`);
+            return;
+        }
+
+        log.audit('START', `File: ${fileId} | Row: ${startRow} | Bank: ${bankAcctId}`);
+
+        const allRows = parseCSV(fileId);
+        if (!allRows || allRows.length === 0) {
+            log.audit('DONE', 'CSV empty or unreadable.');
+            return;
+        }
+
+        const fromIndex = startRow - 1;
+        const batchRows = allRows.slice(fromIndex, fromIndex + BATCH_SIZE);
+
+        if (batchRows.length === 0) {
+            log.audit('DONE', `All ${allRows.length} rows already processed.`);
+            return;
+        }
+
+        // Group into payment events: one payment per (vendor + payment date)
+        const paymentGroups = groupByPaymentEvent(batchRows);
+
+        let successCount    = 0;
+        let skipCount       = 0;
+        let errorCount      = 0;
+        const skipMessages  = [];   // batched — emitted as ONE log entry at end
+        const errorMessages = [];   // batched — emitted as ONE log entry at end
+
+        for (const group of paymentGroups) {
+            try {
+                const result = createBillPayment(group, bankAcctId);
+                if (result.skipped) {
+                    skipCount++;
+                    skipMessages.push(`${group.vendorName} | ${group.paymentDate}: ${result.reason}`);
+                } else {
+                    successCount++;
+                    // One audit per successful payment is acceptable — low volume
+                    log.audit('CREATED',
+                        `ID:${result.paymentId} | ${group.vendorName} | ${group.paymentDate} | ${group.bills.length} bill(s)`
+                    );
+                }
+            } catch (e) {
+                errorCount++;
+                errorMessages.push(`${group.vendorName} | ${group.paymentDate}: ${e.message}`);
+            }
+        }
+
+        // Single consolidated summary — replaces per-record log spam
+        log.audit('BATCH DONE',
+            `Rows ${startRow}–${startRow + batchRows.length - 1} | ` +
+            `Created: ${successCount} | Skipped: ${skipCount} | Errors: ${errorCount}`
+        );
+
+        if (skipMessages.length > 0) {
+            log.audit('SKIPS', skipMessages.join('\n'));
+        }
+        if (errorMessages.length > 0) {
+            log.error('ERRORS', errorMessages.join('\n'));
+        }
+
+        // Reschedule if more rows remain
+        const nextRow = startRow + batchRows.length;
+        if (nextRow <= allRows.length) {
+            reschedule(nextRow, fileId, bankAcctId);
+        } else {
+            log.audit('COMPLETE', `All ${allRows.length} rows processed.`);
+        }
+    };
+
+    // ─── PARSE CSV ────────────────────────────────────────────────────────────
+    const parseCSV = (fileId) => {
+        const content = file.load({ id: fileId }).getContents();
+        const lines   = content.split(/\r?\n/).filter(l => l.trim() !== '');
+        if (lines.length < 2) return [];
+
+        const headers = splitCSVLine(lines[0]);
+        const rows    = [];
+
+        for (let i = 1; i < lines.length; i++) {
+            const values = splitCSVLine(lines[i]);
+            if (!values.length) continue;
+            const row = {};
+            headers.forEach((h, idx) => { row[h.trim()] = (values[idx] || '').trim(); });
+            rows.push(row);
+        }
+        return rows;
+    };
+
+    const splitCSVLine = (line) => {
+        const result = [];
+        let current  = '';
+        let inQuotes = false;
+
+        for (let i = 0; i < line.length; i++) {
+            const ch = line[i];
+            if (ch === '"') {
+                if (inQuotes && line[i + 1] === '"') { current += '"'; i++; }
+                else inQuotes = !inQuotes;
+            } else if (ch === ',' && !inQuotes) {
+                result.push(current);
+                current = '';
+            } else {
+                current += ch;
+            }
+        }
+        result.push(current);
+        return result;
+    };
+
+    // ─── GROUP BY PAYMENT EVENT ───────────────────────────────────────────────
+    const groupByPaymentEvent = (rows) => {
+        const map = new Map();
+        for (const row of rows) {
+            const payDate    = (row['Payment Date'] || '').trim();
+            const vendorName = (row['Name']         || '').trim();
+            if (!payDate || !vendorName) continue;
+
+            const key = `${vendorName}|||${payDate}`;
+            if (!map.has(key)) map.set(key, { vendorName, paymentDate: payDate, bills: [] });
+            map.get(key).bills.push(row);
+        }
+        return Array.from(map.values());
+    };
+
+    // ─── VENDOR LOOKUP ────────────────────────────────────────────────────────
+    /**
+     * Tries four strategies in order to find the vendor internal ID.
+     * NOTE: 'companyname' is NOT a valid N/search filter — use entityid / altname.
+     *
+     *   1. entityid IS  (exact — covers most vendors)
+     *   2. altname  IS  (company / print-on-check name)
+     *   3. entityid CONTAINS  (handles slight naming differences)
+     *   4. altname  CONTAINS
+     */
+    const resolveVendorId = (vendorName) => {
+        if (!vendorName) return null;
+        const strategies = [
+            ['entityid', search.Operator.IS],
+            ['altname',  search.Operator.IS],
+            ['entityid', search.Operator.CONTAINS],
+            ['altname',  search.Operator.CONTAINS]
+        ];
+        for (const [field, op] of strategies) {
+            const id = searchVendorByField(field, op, vendorName);
+            if (id) {
+                dbg('VENDOR FOUND', `"${vendorName}" via ${field} ${op} → ID ${id}`);
+                return id;
+            }
+        }
+        dbg('VENDOR NOT FOUND', vendorName);
+        return null;
+    };
+
+    const searchVendorByField = (fieldId, operator, value) => {
+        let foundId = null;
+        try {
+            search.create({
+                type:    search.Type.VENDOR,
+                filters: [
+                    [fieldId,       operator,              value],
+                    'AND',
+                    ['isinactive',  search.Operator.IS,    false]
+                ],
+                columns: ['internalid']
+            }).run().each((result) => { foundId = result.id; return false; });
+        } catch (e) {
+            // Swallow silently — field may not exist in this account; next strategy will run
+            dbg('vendorSearch', `${fieldId} ${operator} "${value}": ${e.message}`);
+        }
+        return foundId;
+    };
+
+    // ─── BILL LOOKUP ──────────────────────────────────────────────────────────
+    /**
+     * Finds a vendor bill by Document Number (tranid then otherrefnum),
+     * falling back to Transaction Number if Document Number yields nothing.
+     */
+    const resolveBillId = (docNumber, txnNumber) => {
+        const candidates = [docNumber, txnNumber].filter(Boolean);
+        for (const ref of candidates) {
+            let id = searchBillByField('tranid',      ref);
+            if (id) return id;
+            id     = searchBillByField('otherrefnum', ref);
+            if (id) return id;
+        }
+        return null;
+    };
+
+    const searchBillByField = (fieldId, value) => {
+        if (!value) return null;
+        let foundId = null;
+        try {
+            search.create({
+                type:    record.Type.VENDOR_BILL,
+                filters: [
+                    [fieldId,    search.Operator.IS,  value],
+                    'AND',
+                    ['mainline', search.Operator.IS,  true]
+                ],
+                columns: ['internalid']
+            }).run().each((result) => { foundId = result.id; return false; });
+        } catch (e) {
+            dbg('billSearch', `${fieldId} "${value}": ${e.message}`);
+        }
+        return foundId;
+    };
+
+    // ─── DATE PARSER ──────────────────────────────────────────────────────────
+    /**
+     * Parses d/M/yy, d/M/yyyy, dd/MM/yy, dd/MM/yyyy → JS Date.
+     * Short 2-digit years are always treated as 2000+.
+     * Returns null (never throws) on any invalid input.
+     * Guards against JS silently rolling over invalid dates (e.g. Feb 31 → Mar 3).
+     */
+    const parseDate = (dateStr) => {
+        if (!dateStr || typeof dateStr !== 'string') return null;
+        const parts = dateStr.trim().split('/');
+        if (parts.length !== 3) return null;
+
+        const day   = parseInt(parts[0], 10);
+        const month = parseInt(parts[1], 10);
+        let   year  = parseInt(parts[2], 10);
+
+        if (isNaN(day) || isNaN(month) || isNaN(year)) return null;
+        if (day < 1 || day > 31 || month < 1 || month > 12) return null;
+        if (year < 100) year += 2000;
+
+        const d = new Date(year, month - 1, day);
+        if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) {
+            return null;
+        }
+        return d;
+    };
+
+    // ─── CREATE BILL PAYMENT ──────────────────────────────────────────────────
+    const createBillPayment = (group, bankAcctId) => {
+        const { vendorName, paymentDate, bills } = group;
+
+        const vendorId = resolveVendorId(vendorName);
+        if (!vendorId) {
+            return { skipped: true, reason: `Vendor not found: "${vendorName}"` };
+        }
+
+        const tranDate = parseDate(paymentDate);
+        if (!tranDate) {
+            return { skipped: true, reason: `Invalid date "${paymentDate}"` };
+        }
+
+        // Resolve bills — track unresolved refs for a single batched log entry
+        const resolvedBills  = [];
+        const unresolvedRefs = [];
+
+        for (const billRow of bills) {
+            const docNum = (billRow['Document Number']    || '').trim();
+            const txnNum = (billRow['Transaction Number'] || '').trim();
+            const billId = resolveBillId(docNum || txnNum, docNum ? txnNum : '');
+
+            if (billId) {
+                resolvedBills.push({ billId, billRow });
+            } else {
+                unresolvedRefs.push(docNum || txnNum || '(no ref)');
+            }
+        }
+
+        // Single log entry covering all unresolved bills in this group
+        if (unresolvedRefs.length > 0) {
+            log.audit('BILLS NOT FOUND',
+                `${vendorName} | ${paymentDate} | Refs: ${unresolvedRefs.join(', ')}`
+            );
+        }
+
+        if (resolvedBills.length === 0) {
+            return { skipped: true, reason: `No bills resolved for "${vendorName}" on ${paymentDate}` };
+        }
+
+        // Build vendor payment record
+        const paymentRec = record.create({ type: record.Type.VENDOR_PAYMENT, isDynamic: true });
+        paymentRec.setValue({ fieldId: 'entity',   value: vendorId   });
+        paymentRec.setValue({ fieldId: 'account',  value: bankAcctId });
+        paymentRec.setValue({ fieldId: 'trandate', value: tranDate   });
+
+        const docRefs = resolvedBills
+            .map(rb => (rb.billRow['Document Number'] || rb.billRow['Transaction Number'] || '').trim())
+            .filter(Boolean).join(', ');
+        paymentRec.setValue({ fieldId: 'memo', value: `KCARE Import: ${docRefs}` });
+
+        // Apply matching bills on the apply sublist
+        const lineCount  = paymentRec.getLineCount({ sublistId: 'apply' });
+        let appliedCount = 0;
+
+        for (let i = 0; i < lineCount; i++) {
+            const lineDoc = paymentRec.getSublistValue({
+                sublistId: 'apply', fieldId: 'doc', line: i
+            });
+            if (resolvedBills.some(rb => String(rb.billId) === String(lineDoc))) {
+                paymentRec.selectLine({ sublistId: 'apply', line: i });
+                paymentRec.setCurrentSublistValue({
+                    sublistId: 'apply', fieldId: 'apply', value: true
+                });
+                paymentRec.commitLine({ sublistId: 'apply' });
+                appliedCount++;
+            }
+        }
+
+        if (appliedCount === 0) {
+            return {
+                skipped: true,
+                reason: `Bills found but not on apply sublist for "${vendorName}" (already paid or wrong entity)`
+            };
+        }
+
+        const paymentId = paymentRec.save({ enableSourcing: true, ignoreMandatoryFields: false });
+        return { skipped: false, paymentId };
+    };
+
+    // ─── RESCHEDULE ───────────────────────────────────────────────────────────
+    const reschedule = (nextRow, fileId, bankAcctId) => {
+        const scriptObj = runtime.getCurrentScript();
+        const taskId = task.create({
+            taskType:     task.TaskType.SCHEDULED_SCRIPT,
+            scriptId:     scriptObj.id,
+            deploymentId: scriptObj.deploymentId,
+            params: {
+                [PARAM_FILE_ID]:   fileId,
+                [PARAM_START_ROW]: nextRow,
+                [PARAM_BANK_ACCT]: bankAcctId
+            }
+        }).submit();
+        log.audit('RESCHEDULED', `Next row: ${nextRow} | Task: ${taskId}`);
+    };
+
+    return { execute };
+});
